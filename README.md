@@ -1,223 +1,95 @@
 # SGF – Sistema de Gestão de Funcionários
 
 Projeto de treinamento em Laravel para desenvolvimento em equipe (5 estagiários).
-Objetivo: praticar arquitetura em camadas, SOLID, autorização, regras de negócio e trabalho colaborativo com Git.
+
+**Objetivo:** vocês vão projetar e construir o sistema do zero — modelagem de dados, arquitetura, regras de negócio e autorização. Este documento traz o **problema a ser resolvido** (requisitos e regras de negócio), não a solução. As decisões técnicas (tabelas, campos, nomes de classes, estrutura de pastas) são do time.
 
 ---
 
-## 1. Stack
+## 1. Contexto
 
-- PHP 8.2+ / Laravel 11
-- MySQL 8
-- Blade + Livewire (ou Inertia, se o time preferir SPA)
-- Docker + Docker Compose + Nginx
+A empresa precisa de um sistema interno para gerenciar seus funcionários, organizados por setores/departamentos e cargos. Hoje existe um **super admin** que enxerga a empresa toda, e cada setor tem um **admin responsável** apenas por aquele setor.
 
 ---
 
-## 2. Visão geral do domínio
+## 2. Funcionalidades obrigatórias
 
-Sistema interno para gestão de funcionários de uma empresa, contemplando:
+O sistema deve permitir:
 
-1. Cadastro de funcionários (com soft delete)
-2. Cargos com hierarquia (nível hierárquico)
-3. Setores/departamentos
-4. Solicitação de transferência de setor (workflow de aprovação)
-5. Gestão salarial (histórico de reajustes/aumentos)
-6. Histórico de promoções (mudança de cargo)
-7. Autenticação com dois perfis: **super admin** (geral) e **admin de setor** (aprova solicitações do próprio setor)
-8. Dashboard com indicadores básicos
-9. Auditoria simples (log de ações relevantes)
-10. Notificações (in-app ou e-mail) para aprovações/reprovações e criação de conta do admin de setor
-
-> **Observação:** ao criar um setor/departamento, o sistema cria automaticamente um usuário **admin daquele setor**, responsável por aprovar/reprovar promoções, aumentos e transferências relacionados aos funcionários do seu setor. Existe também um **super admin**, que enxerga e aprova tudo, independente de setor.
+1. Cadastro e gestão de funcionários, com exclusão que preserve o histórico (o funcionário não pode simplesmente sumir do banco).
+2. Cadastro de cargos, com algum critério de hierarquia entre eles (para representar quem está acima de quem na empresa).
+3. Cadastro de setores/departamentos.
+4. Ao criar um setor, o sistema deve provisionar automaticamente um usuário administrador responsável por aquele setor.
+5. Solicitação de transferência de um funcionário entre setores, com um fluxo de aprovação/reprovação.
+6. Alteração de salário (aumento), com aprovação e histórico de todas as alterações ao longo do tempo.
+7. Alteração de cargo (promoção), com aprovação e histórico.
+8. Autenticação com dois perfis: **super admin** e **admin de setor**.
+9. Um painel/dashboard com uma visão geral (quantidade de funcionários, solicitações pendentes, etc.).
 
 ---
 
-## 3. Arquitetura em camadas
+## 3. Regras de negócio (o que o sistema precisa garantir)
 
-Fluxo de uma requisição, do mais externo ao mais interno:
+1. **Exclusão de funcionário**: precisa ser reversível/rastreável — dados e históricos relacionados a ele não podem ser perdidos.
+2. **Hierarquia de cargos**: deve existir algum atributo/critério que permita saber se um cargo está acima de outro (para organograma e relatórios).
+3. **Admin de setor**: é criado no momento em que o setor é criado, não manualmente depois. Pensem no que acontece se essa criação falhar no meio do processo.
+4. **Quem aprova o quê**:
+   - Uma transferência de setor deve ser decidida pelo setor que vai **receber** o funcionário (ou pelo super admin).
+   - Um aumento de salário ou uma promoção devem ser decididos por alguém responsável pelo setor **atual** do funcionário (ou pelo super admin).
+   - Um admin de setor não pode aprovar/ver o que não é do seu setor.
+5. **Histórico**: nada relacionado a salário ou cargo pode ser sobrescrito sem deixar rastro de quem decidiu, quando e por quê.
+6. **Confiança zero no frontend**: qualquer dado que defina "de quem é isso" ou "quem pode aprovar isso" precisa ser validado no backend, nunca aceito apenas porque veio na requisição.
 
-```
-Rota (routes/web.php | api.php)
-   -> Middleware (auth, verificação de role: super_admin | sector_admin)
-      -> Controller (fino, sem regra de negócio)
-         -> Form Request (validação de entrada)
-            -> Service (regra de negócio, transações)
-               -> Model / Eloquent (persistência, relacionamentos, scopes)
-                  -> MySQL
-         <- Resource / View (formatação da resposta)
-```
-
-Regras:
-
-- **Controller**: só orquestra. Chama Form Request, chama Service, retorna view/response.
-- **Form Request**: valida os dados de entrada (`rules()`).
-- **Service**: contém a regra de negócio (ex: criar setor + admin, aprovar transferência, aplicar aumento). Sempre que houver mais de uma escrita no banco relacionada, usar `DB::transaction()`.
-- **Policy**: decide **quem pode aprovar o quê** (ex: `sector_admin` só aprova solicitações do próprio setor; `super_admin` aprova qualquer uma).
-- **Model**: relacionamentos, scopes (`ativos()`, `porSetor()`), casts, soft delete.
-- **Enum**: status de solicitações, papéis de usuário, tipos de movimentação (evitar strings soltas / números mágicos).
-
-Estrutura de pastas sugerida:
-
-```
-app/
-  Enums/
-    RequestStatus.php
-    UserRole.php
-  Http/
-    Controllers/
-    Requests/
-    Middleware/
-  Models/
-  Policies/
-  Services/
-  Notifications/
-database/
-  migrations/
-  seeders/
-  factories/
-```
+> Como resolver cada uma dessas regras (estrutura de tabelas, nomes de classes, camadas envolvidas) é decisão do time.
 
 ---
 
-## 4. Modelagem de dados
+## 4. Expectativas de arquitetura
 
-### 4.1 `users`
-| Campo | Tipo |
-|---|---|
-| id | bigint |
-| name | string |
-| email | string, unique |
-| password | string |
-| role | enum: `super_admin`, `sector_admin` |
-| sector_id | FK -> sectors, nullable (obrigatório quando `role = sector_admin`; nulo para `super_admin`) |
-| timestamps | |
+Não vamos prescrever nomes de pastas ou classes. O que esperamos:
 
-- `super_admin`: cadastrado manualmente (seeder), enxerga e aprova tudo.
-- `sector_admin`: **criado automaticamente** quando um setor é cadastrado (ver regra de negócio 8). Só aprova/reprova solicitações de funcionários do seu próprio `sector_id`.
+- **Separação de responsabilidades**: a camada que recebe a requisição HTTP não deve conter regra de negócio nem acesso direto ao banco.
+- **Validação de entrada isolada** da lógica que decide o que fazer com os dados.
+- **Regra de negócio centralizada** em um lugar único e reaproveitável (evitar duplicar a mesma regra em vários pontos do código).
+- **Autorização explícita**: deve existir um ponto claro no código onde se decide se aquele usuário pode ou não fazer aquela ação — e esse ponto deve ser fácil de encontrar e testar.
+- **Operações que envolvem mais de uma escrita no banco** (ex: criar setor + criar admin; aprovar transferência + mover o funcionário) precisam ser atômicas — se uma parte falhar, nada deve ficar salvo pela metade.
+- **Sem strings/números soltos** representando estados (pendente, aprovado, reprovado, papéis de usuário, etc.) — usem algum mecanismo da linguagem que deixe isso explícito e seguro.
 
-### 4.2 `sectors` (setores/departamentos)
-| Campo | Tipo |
-|---|---|
-| id | bigint |
-| name | string |
-| description | string nullable |
-| timestamps | |
-
-- Relacionamento: `Sector` tem um `admin` (`hasOne(User::class)`, onde `users.sector_id = sectors.id` e `role = sector_admin`).
-
-### 4.3 `positions` (cargos)
-| Campo | Tipo |
-|---|---|
-| id | bigint |
-| name | string |
-| hierarchy_level | integer (quanto maior, mais alto o cargo) |
-| base_salary | decimal(10,2) nullable |
-| timestamps | |
-
-### 4.4 `employees` (funcionários)
-| Campo | Tipo |
-|---|---|
-| id | bigint |
-| user_id | FK -> users, nullable |
-| name | string |
-| document (CPF) | string, unique |
-| position_id | FK -> positions |
-| sector_id | FK -> sectors |
-| manager_id | FK -> employees, nullable (self-relationship) |
-| salary | decimal(10,2) |
-| hired_at | date |
-| status | enum/string (ativo, afastado, desligado) |
-| deleted_at | **soft delete** |
-| timestamps | |
-
-### 4.5 `sector_transfer_requests`
-| Campo | Tipo |
-|---|---|
-| id | bigint |
-| employee_id | FK -> employees |
-| current_sector_id | FK -> sectors |
-| requested_sector_id | FK -> sectors |
-| requested_by | FK -> users |
-| approved_by | FK -> users, nullable |
-| status | enum: pending, approved, rejected |
-| reason | text nullable |
-| decided_at | datetime nullable |
-| timestamps | |
-
-### 4.6 `salary_histories`
-| Campo | Tipo |
-|---|---|
-| id | bigint |
-| employee_id | FK -> employees |
-| previous_salary | decimal(10,2) |
-| new_salary | decimal(10,2) |
-| reason | string nullable |
-| approved_by | FK -> users |
-| effective_date | date |
-| timestamps | |
-
-### 4.7 `position_histories` (promoções)
-| Campo | Tipo |
-|---|---|
-| id | bigint |
-| employee_id | FK -> employees |
-| previous_position_id | FK -> positions |
-| new_position_id | FK -> positions |
-| approved_by | FK -> users |
-| effective_date | date |
-| timestamps | |
-
-**Relacionamentos-chave:**
-- `Employee` pertence a `Position`, `Sector` e opcionalmente a um `manager` (outro `Employee`).
-- `Employee` tem muitos `SalaryHistory`, `PositionHistory`, `SectorTransferRequest`.
-- `Position` tem muitos `Employee`.
+Discutam entre vocês qual estrutura de camadas (e onde cada responsabilidade mora) faz mais sentido, documentem a decisão e sejam consistentes com ela no projeto inteiro.
 
 ---
 
-## 5. Regras de negócio
+## 5. Papéis de usuário (o que cada um pode fazer, não como implementar)
 
-1. **Soft delete**: ao "excluir" um funcionário, ele não some do banco (`deleted_at` preenchido). Use `SoftDeletes` no model. Dados de histórico (salário, cargo, transferências) devem ser preservados mesmo após o soft delete.
-2. **Hierarquia por cargo**: cada `Position` tem `hierarchy_level`, usado para representar o organograma da empresa (quem está acima de quem) e para exibir relatórios/dashboard. Ela é informativa/organizacional; **quem aprova é definido pelo setor** (ver regras 3, 4 e 5), não pelo cargo.
-3. **Solicitação de transferência de setor**:
-   - A solicitação é registrada com status `pending`.
-   - Deve ser aprovada pelo **admin do setor de destino** (o setor que vai receber o funcionário) ou pelo `super_admin`.
-   - Ao aprovar, atualizar `employees.sector_id` dentro de uma transação e registrar `decided_at`.
-4. **Gestão de salário (aumento)**:
-   - Toda alteração de salário passa por `SalaryHistory` (nunca alterar `employees.salary` direto sem registrar histórico).
-   - Aprovação feita pelo **admin do setor atual do funcionário** ou pelo `super_admin`.
-5. **Promoção de cargo**: mesma lógica do salário (aprovação pelo admin do setor atual do funcionário ou `super_admin`), gravando em `PositionHistory`.
-6. **Validação de entrada**: nunca confiar em `employee_id`/`sector_id`/valores sensíveis vindos do frontend sem revalidar no backend (Form Request + Service + Policy).
-7. **Auditoria mínima**: toda aprovação/rejeição grava `approved_by` (usuário logado) e `decided_at`/`effective_date`.
-8. **Criação automática do admin de setor**: ao criar um `Sector`, o `SectorService` deve, na mesma transação:
-   - Criar o registro em `sectors`;
-   - Criar um `User` com `role = sector_admin` e `sector_id` apontando para o setor recém-criado;
-   - Gerar uma senha temporária (ou link de definição de senha) e disparar uma `Notification` (e-mail) com as credenciais/instruções de primeiro acesso.
-   - Se qualquer etapa falhar, nada deve ser persistido (rollback).
-
----
-
-## 6. Roadmap sugerido (sprints)
-
-| Sprint | Entrega |
+| Papel | Pode fazer |
 |---|---|
-| 1 | Setup do projeto, Docker, autenticação (super admin + admin de setor), migrations base (users, positions, sectors, employees) |
-| 2 | CRUD de Cargos e Setores (com criação automática do admin de setor) + CRUD de Funcionários (com soft delete) |
-| 3 | Hierarquia (manager_id), organograma e Policies (super_admin / sector_admin) |
-| 4 | Solicitação de transferência de setor (workflow com aprovação do admin do setor de destino) |
-| 5 | Gestão salarial (histórico de aumentos) + histórico de promoções (aprovação pelo admin do setor atual) |
-| 6 | Dashboard, relatórios simples e notificações (incluindo e-mail de criação de admin de setor) |
+| **Super admin** | Ver e decidir tudo, em qualquer setor |
+| **Admin de setor** | Ver e decidir apenas o que é do seu próprio setor |
+
+Pensem em como impedir que um admin de setor acesse ou aprove algo de outro setor, inclusive se ele tentar manipular a requisição diretamente.
 
 ---
 
-## 7. Boas práticas obrigatórias
+## 6. Roadmap sugerido (marcos, não tarefas técnicas)
 
-- Form Requests para toda validação de entrada.
-- Policies para toda autorização de aprovação (`sector_admin` só mexe no próprio setor; nunca `if ($user->role == 'admin')` espalhado pelos controllers).
-- Enums (`RequestStatus::Pending`, `UserRole::SectorAdmin`, etc.) em vez de strings soltas.
-- `DB::transaction()` em qualquer fluxo que grave em mais de uma tabela (ex: criar setor + admin; aprovar transferência).
-- `with()` para evitar N+1 (ex: `Employee::with('position', 'sector')`).
-- Seeders com dados fake (via Factories) para popular o ambiente de dev, incluindo um `super_admin` padrão.
+| Sprint | Marco funcional |
+|---|---|
+| 1 | Autenticação funcionando com os dois perfis; setores e cargos cadastráveis |
+| 2 | Criação automática do admin de setor; funcionários cadastráveis com exclusão reversível |
+| 3 | Hierarquia de cargos visível/consultável; controle de acesso por setor funcionando de ponta a ponta |
+| 4 | Fluxo completo de solicitação e aprovação de transferência de setor |
+| 5 | Fluxo completo de aumento salarial e de promoção, com histórico consultável |
+| 6 | Dashboard, notificações e revisão geral do projeto |
+
+---
+
+## 7. Critérios de avaliação
+
+- O sistema resolve corretamente as regras de negócio da seção 3?
+- Um admin de setor consegue, de alguma forma, acessar ou aprovar algo de outro setor? (não deveria)
+- Existe duplicação evidente da mesma regra em lugares diferentes do código?
+- As operações compostas (ex: aprovar → mudar setor) deixam o banco em estado inconsistente se algo falhar no meio?
+- O código está organizado de um jeito que outra pessoa do time consegue entender sem explicação verbal?
 
 ---
 
@@ -228,14 +100,3 @@ docker compose up -d --build
 docker compose exec app php artisan migrate --seed
 docker compose exec app php artisan optimize:clear
 ```
-
----
-
-## 9. Definition of Done (por funcionalidade)
-
-- [ ] Migration criada e revisada
-- [ ] Model com relacionamentos e (quando aplicável) `SoftDeletes`
-- [ ] Form Request validando entrada
-- [ ] Policy cobrindo autorização (super_admin / sector_admin)
-- [ ] Service com a regra de negócio (transação quando necessário)
-- [ ] Testado manualmente conforme o fluxo descrito neste README
